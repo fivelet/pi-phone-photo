@@ -1,0 +1,19 @@
+{
+  "name": "pi-phone-photo",
+  "version": "0.1.0",
+  "description": "Get phone photos (or any dropped image) into a Pi coding-agent session",
+  "keywords": ["pi-package", "pi-extension", "phone", "photo", "media", "coding-agent"],
+  "license": "MIT",
+  "author": "fivelet",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fivelet/pi-phone-photo.git"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": ["./extensions/phone-photo.ts"]
+  },
+  "files": ["extensions/", "bin/", "README.md", "CHANGELOG.md", "LICENSE"]
+}

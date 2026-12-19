@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+# pi-photo — move phone photos (or any synced media) into a Pi session's inbox.
+#
+# The Pi extension extensions/phone-photo.ts reads this inbox and attaches a
+# file to the session on /photo. This script is the same plumbing for shells,
+# automation, and agents that do not have the extension.
+#
+# Sources (PI_PHOTO_SOURCE):
+#   termux (default) — ssh into the phone (Termux sshd) and scp the newest
+#                      photo/video. Works over LAN or WireGuard.
+#   adb               — any Android with USB/network adb: `adb pull` the newest
+#                      file from the DCIM dir. No Termux needed.
+#   folder            — copy the newest image from a local directory (a sync
+#                      folder: Syncthing, Nextcloud, Dropbox, …).
+#   none              — nothing to pull; use the inbox directly.
+#
+# Usage:
+#   pi-photo pull          newest media from the source -> inbox, prints path
+#   pi-photo snap          phone takes a fresh photo (termux source only)
+#   pi-photo list          inbox contents (pending vs already attached)
+#   pi-photo newest        path of newest pending file
+#   pi-photo clip          copy newest pending image to clipboard (Ctrl+V in Pi)
+#   pi-photo prune         delete attached files older than PI_PHOTO_PRUNE_DAYS
+#
+# Env overrides:
+#   PI_PHOTO_SOURCE        termux | adb | folder | none   (default: termux)
+#   PI_PHOTO_INBOX         inbox dir (default: ~/PiInbox)
+#   PI_PHOTO_HOST          ssh target for termux (default: phone)
+#   PI_PHOTO_PHONE_DIRS    colon-separated dirs on the phone (termux)
+#   PI_PHOTO_VIDEO_DIRS    colon-separated video dirs on the phone (termux)
+#   PI_PHOTO_ADB_DEVICE    adb device serial (default: first/only device)
+#   PI_PHOTO_ADB_DIR       DCIM dir on the Android (default: /sdcard/DCIM/Camera)
+#   PI_PHOTO_SOURCE_DIR    directory to pull from (folder source)
+#   PI_PHOTO_PRUNE_DAYS    delete attached files at this age (default: 14, 0=never)
+#   PI_PHOTO_RETAIN_DAYS   delete any file at this age (default: 30, 0=never)
+#
+# Never echoes photo bytes; prints paths only.
+
+set -euo pipefail
+
+SOURCE="${PI_PHOTO_SOURCE:-termux}"
+INBOX="${PI_PHOTO_INBOX:-$HOME/PiInbox}"
+STATE="$INBOX/.attached.txt"
+HOST="${PI_PHOTO_HOST:-phone}"
+PHONE_DIRS="${PI_PHOTO_PHONE_DIRS:-/data/data/com.termux/files/home/storage/DCIM/Camera:/storage/emulated/0/DCIM/Camera}"
+VIDEO_DIRS="${PI_PHOTO_VIDEO_DIRS:-/data/data/com.termux/files/home/storage/DCIM/Camera:/data/data/com.termux/files/home/storage/Movies:/data/data/com.termux/files/home/storage/DCIM/Screen Records}"
+TERMUX_HOME="/data/data/com.termux/files/home"
+ADB_DEVICE="${PI_PHOTO_ADB_DEVICE:-}"
+ADB_DIR="${PI_PHOTO_ADB_DIR:-/sdcard/DCIM/Camera}"
+SOURCE_DIR="${PI_PHOTO_SOURCE_DIR:-}"
+MEDIA_EXTS=(jpg jpeg png webp gif heic mp4 mov mkv 3gp)
+
+mkdir -p "$INBOX"
+
+# Build the find -iname expression as an array (quotes would become literal).
+FIND_EXPR=()
+for e in "${MEDIA_EXTS[@]}"; do
+  [ ${#FIND_EXPR[@]} -gt 0 ] && FIND_EXPR+=( -o )
+  FIND_EXPR+=( -iname "*.$e" )
+done
+
+# Same expression as a quoted string for remote (ssh) shells, which need the
+# globs protected from their own expansion.
+REMOTE_EXTS=""
+for e in "${MEDIA_EXTS[@]}"; do
+  [ -n "$REMOTE_EXTS" ] && REMOTE_EXTS="$REMOTE_EXTS -o "
+  REMOTE_EXTS="$REMOTE_EXTS -iname '*.$e'"
+done
+
+expand_dirs() {
+  # colon-separated dirs -> space-separated, ~ expanded for Termux
+  sed "s|:~|$TERMUX_HOME|g; s|^~|$TERMUX_HOME|" <<< "$1" | tr ':' ' '
+}
+
+kind_of() {
+  case "$1" in
+    *.mp4|*.mov|*.mkv|*.3gp) echo video ;;
+    *) echo phone ;;
+  esac
+}
+
+stamp_name() {
+  # $1 = source path; echoes inbox destination path
+  local remote="$1" stamp safe kind
+  stamp="$(date -u +%Y%m%d%H%M)"
+  kind="$(kind_of "$remote")"
+  safe="$(basename "$remote" | tr -c '[:alnum:].-' '-' | sed -e 's/^-//' -e 's/-$//' -e 's/_/-/g')"
+  echo "$INBOX/$kind-$stamp-$safe"
+}
+
+pull_termux() {
+  local dirs vdirs line remote dest
+  dirs="$(expand_dirs "$PHONE_DIRS")"
+  vdirs="$(expand_dirs "$VIDEO_DIRS")"
+  line="$(ssh -o ConnectTimeout=8 "$HOST" \
+    "find $dirs $vdirs -maxdepth 2 -type f \( $REMOTE_EXTS \) -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1")"
+  [ -n "$line" ] || { echo "pi-photo: no media found on $HOST (device offline, ssh/WG down, or storage permission not granted)" >&2; return 1; }
+  remote="${line#* }"
+  dest="$(stamp_name "$remote")"
+  scp -o ConnectTimeout=8 "$HOST:$remote" "$dest" >/dev/null
+  echo "$dest"
+}
+
+pull_adb() {
+  local adb_args=() name remote dest
+  [ -n "$ADB_DEVICE" ] && adb_args=(-s "$ADB_DEVICE")
+  local listing
+  listing="$(adb "${adb_args[@]}" shell "ls -1t $ADB_DIR 2>/dev/null" 2>/dev/null || true)"
+  [ -n "$listing" ] || { echo "pi-photo: adb did not list $ADB_DIR (device connected? adb authorized?)" >&2; return 1; }
+  local e
+  for name in $listing; do
+    case "$name" in .*) continue ;; esac
+    for e in "${MEDIA_EXTS[@]}"; do
+      case "$name" in
+        *.$e)
+          remote="$ADB_DIR/$name"
+          dest="$(stamp_name "$remote")"
+          adb "${adb_args[@]}" pull "$remote" "$dest" >/dev/null
+          echo "$dest"
+          return 0
+          ;;
+      esac
+    done
+  done
+  echo "pi-photo: no media files in $ADB_DIR on the device" >&2
+  return 1
+}
+
+pull_folder() {
+  [ -n "$SOURCE_DIR" ] || { echo "pi-photo: folder source needs PI_PHOTO_SOURCE_DIR" >&2; return 2; }
+  local root="${SOURCE_DIR/#\~/$HOME}" newest="" best=0
+  [ -d "$root" ] || { echo "pi-photo: source dir does not exist: $root" >&2; return 1; }
+  while IFS= read -r f; do
+    local mt; mt=$(stat -c %Y "$f" 2>/dev/null || echo 0)
+    if [ "$mt" -gt "$best" ]; then best="$mt"; newest="$f"; fi
+  done < <(find "$root" -maxdepth 2 -type f \( "${FIND_EXPR[@]}" \) 2>/dev/null)
+  [ -n "$newest" ] || { echo "pi-photo: no media files in $root" >&2; return 1; }
+  local dest; dest="$(stamp_name "$newest")"
+  cp "$newest" "$dest"
+  echo "$dest"
+}
+
+pull() {
+  case "$SOURCE" in
+    termux) pull_termux ;;
+    adb)    pull_adb ;;
+    folder) pull_folder ;;
+    none)   echo "pi-photo: source is 'none' — drop files into $INBOX instead" >&2; return 1 ;;
+    *)      echo "pi-photo: unknown PI_PHOTO_SOURCE '$SOURCE' (termux|adb|folder|none)" >&2; return 2 ;;
+  esac
+}
+
+snap() {
+  [ "$SOURCE" = "termux" ] || { echo "pi-photo: snap needs PI_PHOTO_SOURCE=termux (currently '$SOURCE')" >&2; return 2; }
+  local remote dest stamp out
+  remote="$TERMUX_HOME/pi-snap-$(date +%s).jpg"
+  out="$(ssh -o ConnectTimeout=8 "$HOST" "termux-camera-photo $remote 2>&1" || true)"
+  if grep -q '"error"' <<< "$out"; then
+    echo "pi-photo: phone refused to capture — Termux:API app installed and camera permission granted?" >&2
+    return 1
+  fi
+  ssh -o ConnectTimeout=8 "$HOST" "test -s $remote && echo ok" | grep -q ok || {
+    echo "pi-photo: capture produced no file" >&2; return 1; }
+  stamp="$(date -u +%Y%m%d%H%M)"
+  dest="$INBOX/snap-$stamp.jpg"
+  scp -o ConnectTimeout=8 "$HOST:$remote" "$dest" >/dev/null
+  ssh -o ConnectTimeout=8 "$HOST" "rm -f $remote" >/dev/null 2>&1 || true
+  echo "$dest"
+}
+
+pending_newest() {
+  # newest file in the inbox that is not already attached
+  local state=""
+  [ -f "$STATE" ] && state="$(cat "$STATE")"
+  find "$INBOX" -maxdepth 1 -type f \( "${FIND_EXPR[@]}" \) \
+    -printf '%T@ %p\n' 2>/dev/null | sort -rn | while read -r _ts path; do
+      grep -Fxq "$path" <<< "$state" || { echo "$path"; break; }
+    done
+}
+
+list() {
+  local attached=0 newest count
+  [ -f "$STATE" ] && attached="$(wc -l < "$STATE")"
+  newest="$(pending_newest)"
+  count="$(find "$INBOX" -maxdepth 1 -type f \( "${FIND_EXPR[@]}" \) 2>/dev/null | wc -l)"
+  echo "inbox: $INBOX ($count file(s), source: $SOURCE)"
+  if [ -n "$newest" ]; then echo "pending: $(basename "$newest")"; else echo "pending: none new"; fi
+  echo "attached: $attached"
+}
+
+clip() {
+  local path
+  path="$(pending_newest)"
+  [ -n "$path" ] || { echo "pi-photo: nothing pending to copy" >&2; return 1; }
+  # Pi pastes clipboard images on Ctrl+V; convert anything non-native first.
+  case "$path" in
+    *.jpg|*.jpeg|*.png|*.webp|*.gif) wl-copy < "$path" ;;
+    *) magick -quiet "$path" png:- | wl-copy ;;
+  esac
+  echo "pi-photo: copied $(basename "$path") to clipboard — paste into Pi with Ctrl+V"
+}
+
+prune() {
+  # Delete attached files older than PRUNE_DAYS, plus anything older than RETAIN_DAYS.
+  local pd rd now cutoff removed=0 aged=0 f
+  pd="${PI_PHOTO_PRUNE_DAYS:-14}"
+  rd="${PI_PHOTO_RETAIN_DAYS:-30}"
+  now=$(date +%s)
+  cutoff=$((now - pd * 86400))
+  for f in "$INBOX"/*; do
+    [ -f "$f" ] || continue
+    case "$(basename "$f")" in .*) continue ;; esac
+    local mt; mt=$(stat -c %Y "$f")
+    if [ -f "$STATE" ] && grep -Fxq "$f" "$STATE" && [ "$mt" -lt "$cutoff" ]; then
+      rm -f "$f"; removed=$((removed+1))
+    elif [ "$rd" -gt 0 ] && [ "$mt" -lt "$((now - rd * 86400))" ]; then
+      rm -f "$f"; aged=$((aged+1))
+    fi
+  done
+  # drop state lines whose file is gone
+  if [ -f "$STATE" ]; then
+    : > "$STATE.tmp"
+    while IFS= read -r p; do
+      [ -f "$p" ] && printf '%s\n' "$p" >> "$STATE.tmp"
+    done < "$STATE"
+    mv "$STATE.tmp" "$STATE"
+  fi
+  echo "pi-photo: pruned $removed attached file(s) older than ${pd}d, $aged file(s) older than ${rd}d"
+}
+
+case "${1:-pull}" in
+  pull)   pull ;;
+  snap)   snap ;;
+  list)   list ;;
+  newest) pending_newest ;;
+  clip)   clip ;;
+  prune)  prune ;;
+  *) echo "usage: pi-photo pull|snap|list|newest|clip|prune" >&2; exit 2 ;;
+esac
