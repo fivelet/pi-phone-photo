@@ -124,6 +124,14 @@ the default keeps photos on machines you control.
 | `PI_PHOTO_WATCH` | on | arrival notification |
 | `PI_PHOTO_DEBUG` | — | `1` = debug notifications |
 
+## Troubleshooting
+
+When `/photo` reports "nothing pulled from source …", the warning includes the
+actual cause: ssh could not reach the host (with ssh's own error text), no
+matching media in the configured dirs, or a failed scp / `adb pull` / folder
+copy with exit code and stderr. Set `PI_PHOTO_DEBUG=1` for per-step debug
+notifications.
+
 ## CLI (no extension required)
 
 `bin/pi-photo` mirrors the extension for shells, scripts, and other agent harnesses:

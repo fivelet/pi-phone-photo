@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.1.1] - 2026-12-20
+
+Fixed the termux pull path and made failures tell you why.
+
+- Fixed: the remote `find` was built in JS template literals, which silently
+  drop the backslash from `\(` / `\)` (shell grouping) and turn `\n` into a
+  real newline — the phone's shell saw a syntax error on every pull.
+- Fixed: the sort/head stages of the remote pipeline had no `|` pipes, so
+  `find` received them as arguments and failed; its stderr was swallowed by
+  `2>/dev/null`, making the pull fail with no diagnosable output.
+- Fixed: `PI_PHOTO_DEBUG=1` crashed the pull with `ctx is not defined`.
+- Diagnostics: pull failures now say why — unreachable host (with ssh's own
+  error text), no matching media in the configured dirs, or a failed scp /
+  `adb pull` / folder copy with exit code and stderr — instead of one generic
+  "device offline" warning for every case. Applies to all sources (termux,
+  adb, folder) and to `/photo snap`.
+
 ## [0.1.0] - 2026-12-19
 
 Initial release.

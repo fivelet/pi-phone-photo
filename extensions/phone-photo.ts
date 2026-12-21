@@ -238,22 +238,29 @@ async function snapFromPhone(): Promise<{ file: string; source: string } | null>
     return null;
   }
   const check = await run("ssh", ["-o", "ConnectTimeout=8", HOST, `test -s ${remote} && echo ok || echo empty`], 15000);
-  if (!check.stdout.includes("ok")) return null;
+  if (!check.stdout.includes("ok")) {
+    ctxlessError = "camera captured no data (Termux:API busy or camera permission missing?)";
+    return null;
+  }
   const dest = path.join(INBOX, `snap-${new Date().toISOString().slice(0, 16).replace(/[:T-]/g, "")}.jpg`);
   const copy = await run("scp", ["-o", "ConnectTimeout=8", `${HOST}:${remote}`, dest], 60000);
-  if (copy.code !== 0 || !fs.existsSync(dest)) return null;
+  if (copy.code !== 0 || !fs.existsSync(dest)) {
+    ctxlessError = `scp of snapshot failed (exit ${copy.code})${copy.stderr.trim() ? `: ${copy.stderr.trim().slice(0, 120)}` : ""}`;
+    return null;
+  }
   run("ssh", [HOST, `rm -f ${remote}`], 10000).catch(() => {});
   return { file: dest, source: remote };
 }
 
 let ctxlessError = "";
+let lastPullError = "";
 let lastCaptionReason = "";
 // Set by agent_start / agent_settled: true while a run is active.
 let busy = false;
 
 /** Newest photo on the phone, pulled into the inbox over SSH (WireGuard or LAN). */
 /** Newest phone media (photo or video) under the configured dirs. */
-async function pullFromPhone(): Promise<{ file: string; source: string; video: boolean } | null> {
+async function pullFromPhone(notify?: (msg: string) => void): Promise<{ file: string; source: string; video: boolean } | null> {
   const home = "/data/data/com.termux/files/home";
   const expand = (d: string) => d.replace(/^~\//, `${home}/`);
   const imgDirs = PHONE_DIRS.map(expand).join(" ");
@@ -262,22 +269,37 @@ async function pullFromPhone(): Promise<{ file: string; source: string; video: b
   const vidExts = "-iname '*.mp4' -o -iname '*.mov' -o -iname '*.m4v' -o -iname '*.mkv' -o -iname '*.webm' -o -iname '*.avi' -o -iname '*.3gp'";
   const remoteCmd = [
     `find ${imgDirs} ${vidDirs} -maxdepth 2 -type f`,
-    `\( ${imgExts} -o ${vidExts} \)`,
-    `-printf '%T@ %p\n' 2>/dev/null`,
-    "sort -rn",
-    "head -1",
+    // JS drops an unrecognized escape's backslash ("\(" === "(") and turns \n into
+    // a real newline: double them so the phone's shell sees \( \) and find sees \n.
+    `\\( ${imgExts} -o ${vidExts} \\)`,
+    `-printf '%T@ %p\\n' 2>/dev/null`,
+    "| sort -rn",
+    "| head -1",
   ].join(" ");
   const probe = await run("ssh", ["-o", "ConnectTimeout=8", HOST, remoteCmd], 25000);
-  if (DEBUG) ctx.ui.notify(`photo-photo dbg: probe rc=${probe.code} out=${JSON.stringify(probe.stdout.trim().slice(0, 90))} err=${JSON.stringify(probe.stderr.trim().slice(0, 90))}`, "info");
+  if (DEBUG) notify?.(`phone-photo dbg: probe rc=${probe.code} out=${JSON.stringify(probe.stdout.trim().slice(0, 90))} err=${JSON.stringify(probe.stderr.trim().slice(0, 90))}`);
   const line = probe.stdout.trim().split("\n")[0];
-  if (!line) return null;
+  if (!line) {
+    if (probe.code === 0) {
+      lastPullError = "phone reachable, but no matching media in the configured dirs (PI_PHOTO_PHONE_DIRS / PI_PHOTO_VIDEO_DIRS)";
+    } else if (probe.code === 255) {
+      lastPullError = `ssh could not reach ${HOST} (offline, WG down, or auth failed)${probe.stderr.trim() ? `: ${probe.stderr.trim().slice(0, 120)}` : ""}`;
+    } else {
+      const detail = probe.stderr.trim() || probe.stdout.trim();
+      lastPullError = `remote find failed (exit ${probe.code})${detail ? `: ${detail.slice(0, 120)}` : ""}`;
+    }
+    return null;
+  }
   const remotePath = line.replace(/^\S+\s+/, "").trim();
   const video = VIDEO_RE.test(remotePath);
   const stamp = new Date().toISOString().slice(0, 16).replace(/[:T-]/g, "");
   const safe = path.basename(remotePath).replace(/[^\w.\-]/g, "-");
   const dest = path.join(INBOX, `${video ? "video" : "phone"}-${stamp}-${safe}`);
   const copy = await run("scp", ["-o", "ConnectTimeout=8", `${HOST}:${remotePath}`, dest], 120000);
-  if (copy.code !== 0 || !fs.existsSync(dest)) return null;
+  if (copy.code !== 0 || !fs.existsSync(dest)) {
+    lastPullError = `scp failed (exit ${copy.code})${copy.stderr.trim() ? `: ${copy.stderr.trim().slice(0, 120)}` : ""}`;
+    return null;
+  }
   return { file: dest, source: remotePath, video };
 }
 
@@ -287,28 +309,41 @@ async function pullFromAdb(): Promise<{ file: string; source: string; video: boo
   const ls = await run("adb", [...adb, "shell", `ls -1t ${ADB_DIR} 2>/dev/null`], 15000);
   if (ls.code !== 0) {
     if (DEBUG) console.error(`phone-photo: adb ls failed (${ls.stderr.trim().slice(0, 120)})`);
+    lastPullError = `adb ls failed on ${ADB_DEVICE || "device"} (exit ${ls.code})${ls.stderr.trim() ? `: ${ls.stderr.trim().slice(0, 120)}` : " — is the device connected and authorized?"}`;
     return null;
   }
   const names = ls.stdout
     .split("\n")
     .map((n) => n.trim())
     .filter((n) => n && !n.startsWith(".") && (IMAGE_RE.test(n) || VIDEO_RE.test(n)));
-  if (names.length === 0) return null;
+  if (names.length === 0) {
+    lastPullError = `no matching media in ${ADB_DIR} on the device`;
+    return null;
+  }
   const remote = `${ADB_DIR}/${names[0]}`;
   const video = VIDEO_RE.test(remote);
   const stamp = new Date().toISOString().slice(0, 16).replace(/[:T-]/g, "");
   const safe = path.basename(remote).replace(/[^\w.\-]/g, "-");
   const dest = path.join(INBOX, `${video ? "video" : "phone"}-${stamp}-${safe}`);
   const copy = await run("adb", [...adb, "pull", remote, dest], 120000);
-  if (copy.code !== 0 || !fs.existsSync(dest)) return null;
+  if (copy.code !== 0 || !fs.existsSync(dest)) {
+    lastPullError = `adb pull failed (exit ${copy.code})${copy.stderr.trim() ? `: ${copy.stderr.trim().slice(0, 120)}` : ""}`;
+    return null;
+  }
   return { file: dest, source: remote, video };
 }
 
 /** Newest media file from a local directory (a sync folder), copied into the inbox. */
 async function pullFromFolder(): Promise<{ file: string; source: string; video: boolean } | null> {
-  if (!SOURCE_DIR) return null;
+  if (!SOURCE_DIR) {
+    lastPullError = "PI_PHOTO_SOURCE_DIR is not set — nothing to pull from";
+    return null;
+  }
   const root = path.resolve(SOURCE_DIR.replace(/^~\//, `${HOME}/`));
-  if (!fs.existsSync(root)) return null;
+  if (!fs.existsSync(root)) {
+    lastPullError = `source dir not found: ${root}`;
+    return null;
+  }
   let best: { file: string; mtime: number } | null = null;
   const walk = (dir: string, depth: number): void => {
     if (depth > 2) return;
@@ -335,7 +370,10 @@ async function pullFromFolder(): Promise<{ file: string; source: string; video: 
     }
   };
   walk(root, 0);
-  if (!best) return null;
+  if (!best) {
+    lastPullError = `no media files found under ${root} (searched 2 levels deep)`;
+    return null;
+  }
   const video = VIDEO_RE.test(best.file);
   const stamp = new Date().toISOString().slice(0, 16).replace(/[:T-]/g, "");
   const safe = path.basename(best.file).replace(/[^\w.\-]/g, "-");
@@ -346,11 +384,12 @@ async function pullFromFolder(): Promise<{ file: string; source: string; video: 
 }
 
 /** Dispatch to the configured source adapter. */
-async function pullFromSource(): Promise<{ file: string; source: string; video: boolean } | null> {
+async function pullFromSource(notify?: (msg: string) => void): Promise<{ file: string; source: string; video: boolean } | null> {
   if (SOURCE === "adb") return pullFromAdb();
   if (SOURCE === "folder") return pullFromFolder();
-  if (SOURCE === "termux") return pullFromPhone();
-  return null; // "none" — inbox-only mode
+  if (SOURCE === "termux") return pullFromPhone(notify);
+  lastPullError = `PI_PHOTO_SOURCE="${SOURCE}" is inbox-only — nothing to pull (valid: termux | adb | folder | none)`;
+  return null;
 }
 
 /**
@@ -744,9 +783,9 @@ export default function (pi: ExtensionAPI) {
       if (!files) {
         let pulled: { file: string; source: string; video: boolean } | null = null;
         if (arg === "pull" || pending().length === 0) {
-          pulled = await pullFromSource();
+          pulled = await pullFromSource((m) => ctx.ui.notify(m, "info"));
           if (!pulled) {
-            ctx.ui.notify(`phone-photo: nothing pulled from source "${SOURCE}" — device offline, adb not connected, or ${SOURCE_DIR || "source dir"} empty`, "warning");
+            ctx.ui.notify(`phone-photo: nothing pulled from source "${SOURCE}" — ${lastPullError || "unknown failure (PI_PHOTO_DEBUG=1 for detail)"}`, "warning");
           }
         }
         files = pending();
