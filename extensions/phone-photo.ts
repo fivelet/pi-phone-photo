@@ -197,7 +197,9 @@ function pending(): string[] {
 async function encode(file: string): Promise<{ data: string; mimeType: string } | null> {
   const ext = extOf(file);
   if (!NATIVE.has(ext)) {
-    const tmp = path.join(INBOX, `.decoded-${path.basename(file)}.png`);
+    // Temp copies live outside the inbox: housekeep() skips dotfiles, so a
+    // crashed run would leave them in ~/PiInbox forever.
+    const tmp = path.join(os.tmpdir(), `pi-photo-decode-${process.pid}-${Date.now()}-${path.basename(file)}.png`);
     const conv = await run("magick", ["-quiet", file, tmp], 30000);
     if (conv.code !== 0 || !fs.existsSync(tmp)) return null;
     const out = { data: fs.readFileSync(tmp).toString("base64"), mimeType: "image/png" };
@@ -263,8 +265,13 @@ let busy = false;
 async function pullFromPhone(notify?: (msg: string) => void): Promise<{ file: string; source: string; video: boolean } | null> {
   const home = "/data/data/com.termux/files/home";
   const expand = (d: string) => d.replace(/^~\//, `${home}/`);
-  const imgDirs = PHONE_DIRS.map(expand).join(" ");
-  const vidDirs = VIDEO_DIRS.map(expand).join(" ");
+  // shortcut: dirs containing a single quote are not escaped, upgrade to a real
+  // shell-quoting helper if someone ever configures one.
+  const quote = (d: string) => `'${d}'`;
+  // Quoted for the remote shell: unquoted, a dir with a space ("DCIM/Screen
+  // Records") reaches find as two args and is silently skipped by 2>/dev/null.
+  const imgDirs = PHONE_DIRS.map(expand).map(quote).join(" ");
+  const vidDirs = VIDEO_DIRS.map(expand).map(quote).join(" ");
   const imgExts = "-iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' -o -iname '*.heic'";
   const vidExts = "-iname '*.mp4' -o -iname '*.mov' -o -iname '*.m4v' -o -iname '*.mkv' -o -iname '*.webm' -o -iname '*.avi' -o -iname '*.3gp'";
   const remoteCmd = [
@@ -397,7 +404,7 @@ async function pullFromSource(notify?: (msg: string) => void): Promise<{ file: s
  * first, then the first frame. Video audio is not analysed — Pi is text+image.
  */
 async function extractFrame(video: string): Promise<{ data: string; mimeType: string } | null> {
-  const tmp = path.join(INBOX, `.frame-${path.basename(video)}.png`);
+  const tmp = path.join(os.tmpdir(), `pi-photo-frame-${process.pid}-${Date.now()}-${path.basename(video)}.png`);
   const attempts = [
     ["ffmpeg", "-y", "-ss", "1", "-i", video, "-frames:v", "1", tmp],
     ["ffmpeg", "-y", "-i", video, "-frames:v", "1", tmp],
@@ -571,7 +578,6 @@ async function attach(pi: any, files: string[], ctx: any, note: string): Promise
     paths.push(file);
   }
   if (paths.length === 0) return null;
-  markAttached(paths);
 
   let header = `${note}\nFile(s): ${paths.join(" ")}`;
   if (videoNotes.length) {
@@ -579,21 +585,27 @@ async function attach(pi: any, files: string[], ctx: any, note: string): Promise
   }
   const modelHasImages = Array.isArray(ctx?.model?.input) && ctx.model.input.includes("image");
 
-  // A command handler counts as "agent already processing", so plain
-  // sendUserMessage is rejected there — always steer. Idle: the triggerTurn
-  // custom message starts a turn; mid-run it lands in the active run.
-  const send = (content: any[], opts?: { trigger?: boolean }) => {
-    pi.sendUserMessage(content, { deliverAs: "steer" });
-    if (opts?.trigger !== false) {
-      pi.sendMessage(
-        { customType: "phone-photo", content: note, display: true },
-        { deliverAs: "steer", triggerTurn: true },
-      );
+  // Always steer: an idle session starts a turn that carries the image blocks
+  // in its first request, a mid-run session gets them as a steer.
+  // Marked only once the message actually landed — a send rejected during
+  // compaction must leave the file pending, not queued for housekeep's delete.
+  let marked = false;
+  const send = async (content: any[]): Promise<boolean> => {
+    try {
+      await pi.sendUserMessage(content, { deliverAs: "steer" });
+    } catch (e) {
+      ctx.ui.notify(`phone-photo: send failed (${(e as Error).message}) — file left pending, /photo again`, "error");
+      return false;
     }
+    if (!marked) {
+      markAttached(paths);
+      marked = true;
+    }
+    return true;
   };
 
   if (modelHasImages) {
-    await send([{ type: "text", text: header }, ...blocks]);
+    if (!(await send([{ type: "text", text: header }, ...blocks]))) return null;
     ctx.ui.notify(`phone-photo: attached ${paths.length} photo(s) to ${ctx.model?.name ?? ctx.model?.id}`, "info");
     return housekeep(paths);
   }
@@ -603,12 +615,12 @@ async function attach(pi: any, files: string[], ctx: any, note: string): Promise
   // endpoint must never block the session.
   const first = captionCandidates(ctx)[0];
   const suggestion = first ? `${first.provider}/${first.id}` : CAPTION_MODEL.join("/");
-  await send([
+  if (!(await send([
     {
       type: "text",
       text: `${header}\n(The active model is text-only — a description follows when the vision endpoint answers. /model ${suggestion} sees the pixels directly.)`,
     },
-  ]);
+  ]))) return null;
   ctx.ui.notify(
     first
       ? `phone-photo: attached ${paths.length} photo(s) as paths — describing with ${first.provider}/${first.id} in the background`

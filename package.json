@@ -1,6 +1,6 @@
 {
   "name": "pi-phone-photo",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Get phone photos (or any dropped image) into a Pi coding-agent session",
   "keywords": ["pi-package", "pi-extension", "phone", "photo", "media", "coding-agent"],
   "license": "MIT",

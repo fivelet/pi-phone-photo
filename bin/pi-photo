@@ -67,9 +67,18 @@ for e in "${MEDIA_EXTS[@]}"; do
   REMOTE_EXTS="$REMOTE_EXTS -iname '*.$e'"
 done
 
-expand_dirs() {
-  # colon-separated dirs -> space-separated, ~ expanded for Termux
-  sed "s|:~|$TERMUX_HOME|g; s|^~|$TERMUX_HOME|" <<< "$1" | tr ':' ' '
+quote_dirs() {
+  # colon-separated dirs -> single-quoted remote args, ~ expanded for Termux.
+  # The quotes matter: unquoted, a dir with a space ("DCIM/Screen Records")
+  # reaches find as two args and is silently skipped by 2>/dev/null.
+  local out="" d arr
+  IFS=':' read -ra arr <<< "$1"
+  for d in "${arr[@]}"; do
+    [ -n "$d" ] || continue
+    d="${d/#~/$TERMUX_HOME}"
+    out="${out:+$out }'$d'"
+  done
+  echo "$out"
 }
 
 kind_of() {
@@ -90,8 +99,8 @@ stamp_name() {
 
 pull_termux() {
   local dirs vdirs line remote dest
-  dirs="$(expand_dirs "$PHONE_DIRS")"
-  vdirs="$(expand_dirs "$VIDEO_DIRS")"
+  dirs="$(quote_dirs "$PHONE_DIRS")"
+  vdirs="$(quote_dirs "$VIDEO_DIRS")"
   line="$(ssh -o ConnectTimeout=8 "$HOST" \
     "find $dirs $vdirs -maxdepth 2 -type f \( $REMOTE_EXTS \) -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1")"
   [ -n "$line" ] || { echo "pi-photo: no media found on $HOST (device offline, ssh/WG down, or storage permission not granted)" >&2; return 1; }

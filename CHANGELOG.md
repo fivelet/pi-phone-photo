@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.1.2] - 2026-12-20
+
+Four fixes in the pull/attach path.
+
+- Fixed: termux dirs with spaces were never searched — `~/storage/DCIM/Screen
+  Records` reached the phone's `find` as two arguments and the error was
+  swallowed by `2>/dev/null`, so screen recordings silently reported "no
+  matching media". Each dir is now single-quoted for the remote shell
+  (`extensions/phone-photo.ts` and `bin/pi-photo`).
+- Fixed: `/photo` sent two messages, and the custom one won the race, so the
+  model's first reply was generated **without the image** (pixels arrived one
+  steer later). Now a single `sendUserMessage(..., { deliverAs: "steer" })`
+  carries header + image blocks and starts the turn itself.
+- Fixed: files were marked attached before the message was sent. A send
+  rejected during compaction left the photo marked and housekeep deleted it
+  after `PI_PHOTO_PRUNE_DAYS` without the model ever seeing it. Marking now
+  happens after a successful send; a failed send leaves the file pending and
+  says so.
+- Fixed: decode/frame temp copies were written into the inbox (`housekeep`
+  skips dotfiles), so a crashed run left them there forever. They now go to
+  the system temp dir.
+
 ## [0.1.1] - 2026-12-20
 
 Fixed the termux pull path and made failures tell you why.
